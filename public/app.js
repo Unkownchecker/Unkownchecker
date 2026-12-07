@@ -11,6 +11,7 @@ const LOCAL_IP_KEY = "lanprint_server_ip";
 const MODE_KEY = "lanprint_mode"; // 'local' | 'remote'
 const RELAY_URL_KEY = "lanprint_relay_url";
 const RELAY_ID_KEY = "lanprint_relay_id";
+const RELAY_SECRET_KEY = "lanprint_relay_secret";
 
 function withTimeout(promise, ms) {
   return Promise.race([
@@ -106,18 +107,31 @@ function normalizeUrl(rawUrl) {
   return url;
 }
 
-async function checkRemote(relayUrl, id) {
+async function checkRemote(relayUrl, id, secretKey) {
   const url = normalizeUrl(relayUrl);
   const cleanId = (id || "").trim().toUpperCase();
-  const res = await withTimeout(fetch(`${url}/relay/${cleanId}/status`, { cache: "no-store" }), 20000);
+  const cleanSecret = window.LanPrintE2EE ? window.LanPrintE2EE.normalizeSecretKey(secretKey) : (secretKey || "").trim();
+  if (!cleanSecret) throw new Error("Please enter your Secret Key from the PrintBridge phone app.");
+  const authToken = await window.LanPrintE2EE.deriveAuthToken(cleanId, cleanSecret);
+
+  const res = await withTimeout(
+    fetch(`${url}/relay/${cleanId}/status`, {
+      cache: "no-store",
+      headers: { "X-Relay-Auth": authToken },
+    }),
+    20000
+  );
   if (!res.ok) {
+    let errMsg = "";
+    try { errMsg = (await res.json()).error || ""; } catch {}
+    if (res.status === 401 || res.status === 403) throw new Error(errMsg || "Invalid Secret Key — check the key on your phone.");
     if (res.status === 404) throw new Error("Printer device offline (check Pairing ID and ensure app is Running)");
     if (res.status === 429) throw new Error("Too many requests — please wait a moment");
-    throw new Error(`Server returned error ${res.status}`);
+    throw new Error(errMsg || `Server returned error ${res.status}`);
   }
   const data = await res.json();
   if (!data.online) throw new Error("Printer host is offline (ensure PrintBridge Pro is running on the host phone)");
-  return url;
+  return { url, authToken };
 }
 
 // ---- App wiring ----
@@ -137,11 +151,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const remoteForm = document.getElementById("remoteForm");
   const relayUrlInput = document.getElementById("relayUrlField");
   const relayIdInput = document.getElementById("relayIdField");
+  const relaySecretInput = document.getElementById("relaySecretField");
 
   const params = new URLSearchParams(location.search);
   const hashId = (location.hash || "").replace(/^#/, "").trim().toUpperCase();
   const queryId = (params.get("id") || params.get("pairing") || hashId || "").trim().toUpperCase();
   const queryRelay = (params.get("relay") || params.get("server") || "").trim();
+  const querySecret = (params.get("key") || params.get("secret") || "").trim();
 
   let defaultOrigin = "";
   try {
@@ -196,22 +212,30 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function connectRemote(relayUrl, id) {
+  async function connectRemote(relayUrl, id, secretKey) {
     const cleanUrl = normalizeUrl(relayUrl) || defaultOrigin;
     const cleanId = (id || "").trim().toUpperCase();
+    const cleanSecret = (secretKey || "").trim();
     if (!cleanId) {
       if (spinner) spinner.classList.add("hidden");
       connStatus.textContent = "Please enter your pairing ID.";
       remoteForm.classList.remove("hidden");
       return;
     }
+    if (!cleanSecret) {
+      if (spinner) spinner.classList.add("hidden");
+      connStatus.textContent = "Please enter your Secret Key from the PrintBridge phone app.";
+      remoteForm.classList.remove("hidden");
+      return;
+    }
 
     setTabs();
-    showConnecting(`Connecting to printer [${cleanId}]…`);
+    showConnecting(`Verifying encrypted connection [${cleanId}]…`);
     try {
-      const base = await checkRemote(cleanUrl, cleanId);
+      const { url: base, authToken } = await checkRemote(cleanUrl, cleanId, cleanSecret);
       localStorage.setItem(RELAY_URL_KEY, cleanUrl);
       localStorage.setItem(RELAY_ID_KEY, cleanId);
+      localStorage.setItem(RELAY_SECRET_KEY, cleanSecret);
       connEl.classList.add("hidden");
       printSection.classList.remove("hidden");
       window.initPrintForm(
@@ -220,7 +244,7 @@ document.addEventListener("DOMContentLoaded", () => {
           print: `${base}/relay/${cleanId}/print`,
           telemetry: `${base}/relay/${cleanId}/telemetry`,
         },
-        { remote: true, pairingId: cleanId, relayUrl: base }
+        { remote: true, pairingId: cleanId, relayUrl: base, secretKey: cleanSecret, authToken }
       );
     } catch (err) {
       if (spinner) spinner.classList.add("hidden");
@@ -238,14 +262,15 @@ document.addEventListener("DOMContentLoaded", () => {
     } else {
       const activeUrl = queryRelay || localStorage.getItem(RELAY_URL_KEY) || defaultOrigin;
       const activeId = queryId || localStorage.getItem(RELAY_ID_KEY);
-      if (activeUrl && activeId) {
-        connectRemote(activeUrl, activeId);
+      const activeSecret = querySecret || localStorage.getItem(RELAY_SECRET_KEY);
+      if (activeUrl && activeId && activeSecret) {
+        connectRemote(activeUrl, activeId, activeSecret);
       } else {
         setTabs();
         if (spinner) spinner.classList.add("hidden");
         connEl.classList.remove("hidden");
         printSection.classList.add("hidden");
-        connStatus.textContent = "Enter your pairing ID to connect";
+        connStatus.textContent = "Enter your pairing ID and Secret Key to connect";
         remoteForm.classList.remove("hidden");
         rescanBtn.classList.add("hidden");
       }
@@ -276,27 +301,38 @@ document.addEventListener("DOMContentLoaded", () => {
     const rawUrl = relayUrlInput.value.trim() || defaultOrigin;
     const url = normalizeUrl(rawUrl);
     const id = relayIdInput.value.trim().toUpperCase();
+    const secret = relaySecretInput ? relaySecretInput.value.trim() : "";
     if (!id) {
       connStatus.textContent = "Please enter your pairing ID.";
       return;
     }
+    if (!secret) {
+      connStatus.textContent = "Please enter the Secret Key shown in your phone app.";
+      return;
+    }
     relayUrlInput.value = url;
-    connectRemote(url, id);
+    connectRemote(url, id, secret);
   });
 
   rescanBtn.addEventListener("click", () => startMode(mode));
   changeServerLink.addEventListener("click", (e) => {
     e.preventDefault();
     if (mode === "local") localStorage.removeItem(LOCAL_IP_KEY);
-    else { localStorage.removeItem(RELAY_URL_KEY); localStorage.removeItem(RELAY_ID_KEY); }
+    else {
+      localStorage.removeItem(RELAY_URL_KEY);
+      localStorage.removeItem(RELAY_ID_KEY);
+      localStorage.removeItem(RELAY_SECRET_KEY);
+    }
     startMode(mode);
   });
 
   // Prefill remote form with anything remembered, for convenience when re-editing.
   const initialUrl = queryRelay || localStorage.getItem(RELAY_URL_KEY) || defaultOrigin;
   const initialId = queryId || localStorage.getItem(RELAY_ID_KEY) || "";
+  const initialSecret = querySecret || localStorage.getItem(RELAY_SECRET_KEY) || "";
   if (initialUrl) relayUrlInput.value = initialUrl;
   if (initialId) relayIdInput.value = initialId;
+  if (relaySecretInput && initialSecret) relaySecretInput.value = initialSecret;
 
   startMode(mode);
 });

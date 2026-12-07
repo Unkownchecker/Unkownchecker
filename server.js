@@ -13,21 +13,22 @@
 
 const express = require("express");
 const multer = require("multer");
-const { WebSocketServer } = require("ws");
+const { WebSocketServer, WebSocket } = require("ws");
 const http = require("http");
 const path = require("path");
 const crypto = require("crypto");
-const { prepareDocumentForPrinter } = require("./prepare-pdf");
 
 const PORT = process.env.PORT || 10000;
-const MAX_FILE_MB = 20;
+const MAX_FILE_MB = 25; // Allow small AES-GCM + metadata overhead above 20MB documents
 const RPC_TIMEOUT_MS = 20000;
 
 const app = express();
+app.set("trust proxy", 1);
+
 app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Content-Type");
+  res.header("X-Content-Type-Options", "nosniff");
+  res.header("X-Frame-Options", "DENY");
+  res.header("Referrer-Policy", "no-referrer");
   if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
@@ -211,15 +212,45 @@ function rpc(deviceId, message, timeoutMs = RPC_TIMEOUT_MS) {
   });
 }
 
-app.get("/health", (req, res) => res.json({ ok: true, server: "test-server", time: Date.now() }));
+function sha256Hex(value) {
+  return crypto.createHash("sha256").update(String(value || ""), "utf8").digest("hex");
+}
+
+function timingSafeHexEqual(a, b) {
+  if (!a || !b || typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function requireRelayAuth(req, res, next) {
+  const token = String(req.get("X-Relay-Auth") || "").trim();
+  if (!token || token.length < 16) {
+    return res.status(401).json({ error: "Secret Key authentication required." });
+  }
+  const device = devices.get(req.params.id);
+  if (!device) {
+    return res.status(404).json({ error: "offline" });
+  }
+  if (!device.authHash) {
+    return res.status(403).json({ error: "Connected host must be updated to v2.7+ with a Secret Key." });
+  }
+  if (!timingSafeHexEqual(sha256Hex(token), device.authHash)) {
+    return res.status(401).json({ error: "Invalid Secret Key for this Pairing ID." });
+  }
+  next();
+}
+
+app.get("/health", (req, res) => res.json({ ok: true, server: "lan-print-relay", e2eeRequired: true, time: Date.now() }));
 app.get("/firmware", (req, res) => res.redirect("/firmware/"));
 
-app.get("/relay/:id/status", (req, res) => {
+app.get("/relay/:id/status", requireRelayAuth, (req, res) => {
   const device = devices.get(req.params.id);
-  res.json({ online: !!device });
+  res.json({ online: !!device, e2ee: true });
 });
 
-app.get("/relay/:id/printers", async (req, res) => {
+app.get("/relay/:id/printers", requireRelayAuth, async (req, res) => {
   try {
     const result = await rpc(req.params.id, { type: "get_printers" });
     if (result.error) return res.status(500).json({ error: result.error });
@@ -229,7 +260,7 @@ app.get("/relay/:id/printers", async (req, res) => {
   }
 });
 
-app.get("/relay/:id/telemetry", (req, res) => {
+app.get("/relay/:id/telemetry", requireRelayAuth, (req, res) => {
   const deviceId = req.params.id;
   const device = devices.get(deviceId);
   const stats = getDeviceTelemetry(deviceId);
@@ -247,71 +278,40 @@ app.get("/relay/:id/telemetry", (req, res) => {
   });
 });
 
-app.post("/relay/:id/print", upload.single("file"), async (req, res) => {
+app.post("/relay/:id/print", requireRelayAuth, upload.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file uploaded" });
   if (!devices.has(req.params.id)) return res.status(404).json({ error: "offline" });
+
+  const fileBuffer = req.file.buffer;
+  // Enforce AES-256-GCM E2EE envelope: magic "LPE1" + 12B IV + ciphertext + 16B tag (>= 32 bytes)
+  const isLpe1 =
+    req.body.e2ee === "1" &&
+    fileBuffer.length >= 32 &&
+    fileBuffer[0] === 0x4c &&
+    fileBuffer[1] === 0x50 &&
+    fileBuffer[2] === 0x45 &&
+    fileBuffer[3] === 0x31;
+
+  if (!isLpe1) {
+    return res.status(400).json({ error: "Encrypted payload (LPE1) required. Please update your app/browser." });
+  }
 
   const deviceId = req.params.id;
   const stats = getDeviceTelemetry(deviceId);
   stats.activeJobs++;
   const jobStartTime = performance.now();
   const generatedJobId = `job_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
-
-  let fileBuffer = req.file.buffer;
-  let filename = req.file.originalname;
+  const maskedFilename = "Encrypted Job";
 
   try {
-    const isFirmware =
-      req.body.isFirmware === true ||
-      req.body.isFirmware === "true" ||
-      /\.(img|dl)$/i.test(filename);
-
-    const isPdf =
-      filename.toLowerCase().endsWith(".pdf") ||
-      (fileBuffer.length > 4 && fileBuffer.slice(0, 5).toString("latin1").startsWith("%PDF-"));
-
-    const isPreformatted =
-      req.body.isPreformatted === true || req.body.isPreformatted === "true";
-
-    // Fast-path: PDFs and preformatted documents bypass slow server-side pdf-lib recompilation completely.
-    // Android's native PdfRenderer renders PDF directly in hardware.
-    // Only raw non-PDF image uploads (PNG, JPG) need conversion.
-    if (!isFirmware && !isPdf && !isPreformatted) {
-      const prepared = await prepareDocumentForPrinter(fileBuffer, filename, {
-        orientation: req.body.orientation,
-        paperSize: req.body.paperSize,
-      });
-      if (prepared && prepared.buffer) {
-        fileBuffer = prepared.buffer;
-        filename = prepared.filename || filename;
-      }
-    }
-
-    // Orientation Preservation in PDF Fast-Path:
-    // If isPdf === true or req.body.isPreformatted === "true", forward orientation: req.body.orientation || "auto".
-    // Only default to "portrait" if non-PDF images were pre-oriented by prepareDocumentForPrinter.
-    const orientation = (isPdf || isPreformatted)
-      ? (req.body.orientation || "auto")
-      : "portrait";
-
     const result = await rpc(
       deviceId,
       {
         type: "print",
-        filename: filename,
+        e2ee: "1",
+        filename: "encrypted.lpe",
         binaryPayload: fileBuffer,
-        options: {
-          printer: req.body.printer,
-          copies: req.body.copies,
-          orientation: orientation,
-          paperSize: req.body.paperSize || "a4",
-          side: req.body.side,
-          scale: req.body.scale,
-          pages: req.body.pages,
-          monochrome: req.body.monochrome,
-          isPreformatted: isPreformatted,
-          bottomMarginInches: req.body.bottomMarginInches !== undefined ? parseFloat(req.body.bottomMarginInches) : 0.0,
-        },
+        options: {},
       },
       90000
     );
@@ -334,8 +334,8 @@ app.post("/relay/:id/print", upload.single("file"), async (req, res) => {
     const jobRecord = {
       jobId: finalJobId,
       timestamp: Date.now(),
-      filename: filename,
-      printer: req.body.printer || "default",
+      filename: maskedFilename,
+      printer: req.body.printer || "Printer",
       status: isSuccess ? "success" : "failed",
       fileSizeBytes: req.file ? req.file.size : fileBuffer.length,
       latencyMs: serverLatencyMs,
@@ -375,8 +375,8 @@ app.post("/relay/:id/print", upload.single("file"), async (req, res) => {
     const jobRecord = {
       jobId: generatedJobId,
       timestamp: Date.now(),
-      filename: filename,
-      printer: req.body.printer || "default",
+      filename: maskedFilename,
+      printer: req.body.printer || "Printer",
       status: "failed",
       fileSizeBytes: req.file ? req.file.size : fileBuffer.length,
       latencyMs: serverLatencyMs,
@@ -403,31 +403,16 @@ app.post("/relay/:id/print", upload.single("file"), async (req, res) => {
   }
 });
 
-app.post("/relay/:id/firmware", upload.single("file"), async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "No file uploaded" });
-  if (!devices.has(req.params.id)) return res.status(404).json({ error: "offline" });
-
-  try {
-    const result = await rpc(
-      req.params.id,
-      {
-        type: "upload_firmware",
-        filename: req.file.originalname,
-        binaryPayload: req.file.buffer,
-      },
-      30000
-    );
-    res.json(result);
-  } catch (err) {
-    const isOffline = err.message === "offline" || err.message === "device_offline" || err.error === "device_offline";
-    const status = isOffline ? 404 : 504;
-    const errorMsg = err.message === "timeout" ? "Printer didn't respond in time" : (err.message || err.error || "offline");
-    res.status(status).json({ error: errorMsg });
-  }
+// Remote firmware upload via public relay is disabled for security.
+// Load firmware directly in Android/data/com.printbridge.pro/files/firmware on the phone.
+app.post("/relay/:id/firmware", (req, res) => {
+  return res.status(403).json({
+    error: "Remote firmware upload is disabled for security. Place firmware in Android/data/com.printbridge.pro/files/firmware on the host phone.",
+  });
 });
 
 // Manual duplex, phase 2: printed after whoever's at the printer flips the stack.
-app.post("/relay/:id/print-manual/:jobId/continue", async (req, res) => {
+app.post("/relay/:id/print-manual/:jobId/continue", requireRelayAuth, async (req, res) => {
   try {
     const result = await rpc(req.params.id, {
       type: "continue_manual",
@@ -441,7 +426,7 @@ app.post("/relay/:id/print-manual/:jobId/continue", async (req, res) => {
   }
 });
 
-app.post("/relay/:id/print-manual/:jobId/cancel", async (req, res) => {
+app.post("/relay/:id/print-manual/:jobId/cancel", requireRelayAuth, async (req, res) => {
   try {
     const result = await rpc(req.params.id, { type: "cancel_manual", jobId: req.params.jobId });
     res.json(result);
@@ -482,19 +467,34 @@ wss.on("connection", (ws, req) => {
     }
 
     if (msg.type === "register" && msg.id) {
-      registeredId = msg.id;
-      // If there was an existing connection for this ID, close it cleanly
-      const existing = devices.get(registeredId);
+      const targetId = String(msg.id).trim().toUpperCase();
+      const authToken = typeof msg.authToken === "string" ? msg.authToken.trim() : "";
+      if (!targetId || authToken.length < 16) {
+        send(ws, { type: "auth_error", error: "Secret Key authentication required to register." });
+        try { ws.close(4001, "auth_required"); } catch {}
+        return;
+      }
+
+      const incomingAuthHash = sha256Hex(authToken);
+      const existing = devices.get(targetId);
       if (existing && existing.ws !== ws) {
+        // Prevent session hijacking: only replace an active connection if the Secret Key matches
+        if (existing.ws.readyState === WebSocket.OPEN && !timingSafeHexEqual(existing.authHash, incomingAuthHash)) {
+          send(ws, { type: "auth_error", error: "Pairing ID already connected with a different Secret Key." });
+          try { ws.close(4003, "unauthorized"); } catch {}
+          return;
+        }
         try { existing.ws.terminate(); } catch {}
       }
+
+      registeredId = targetId;
       const binarySupported = Boolean(
         queryBinary ||
         msg.binarySupported === true ||
         (Array.isArray(msg.capabilities) && (msg.capabilities.includes("binary") || msg.capabilities.includes("binary_frames")))
       );
-      devices.set(registeredId, { ws, lastSeen: Date.now(), binarySupported });
-      send(ws, { type: "registered", id: registeredId, binarySupported });
+      devices.set(registeredId, { ws, authHash: incomingAuthHash, lastSeen: Date.now(), binarySupported });
+      send(ws, { type: "registered", id: registeredId, binarySupported, e2ee: true });
       return;
     }
 

@@ -132,8 +132,8 @@
         <a href="/firmware" style="display:inline-block; font-size:12px; padding:5px 12px; background:#1b2332; color:#5eead4; border:1px solid #2e3d54; border-radius:6px; text-decoration:none; font-weight:bold;">
           ⬇ HP Firmware (.dl)
         </a>
-        <a href="/apk/PrintBridge-Pro.apk?v=26" download="PrintBridge-Pro.apk" style="display:inline-block; font-size:12px; padding:5px 12px; background:#0e3a2f; color:#34d399; border:1px solid #059669; border-radius:6px; text-decoration:none; font-weight:bold;">
-          📱 Download APK (v2.6)
+        <a href="/apk/PrintBridge-Pro.apk?v=27" download="PrintBridge-Pro.apk" style="display:inline-block; font-size:12px; padding:5px 12px; background:#0e3a2f; color:#34d399; border:1px solid #059669; border-radius:6px; text-decoration:none; font-weight:bold;">
+          📱 Download APK (v2.7)
         </a>
       </div>
     </div>
@@ -163,8 +163,10 @@
         <input type="text" id="relayUrlField" placeholder="https://your-relay.onrender.com" />
         <label for="relayIdField" style="margin-top:12px;">Pairing ID</label>
         <input type="text" id="relayIdField" placeholder="e.g. K7QX4M" style="text-transform:uppercase;" />
-        <button type="submit" style="margin-top:14px; width:100%;">Connect</button>
-        <p class="hint">Both of these are shown in the LAN Print desktop app's "Print from anywhere" section.</p>
+        <label for="relaySecretField" style="margin-top:12px;">Secret Key (End-to-End Encryption)</label>
+        <input type="password" id="relaySecretField" placeholder="e.g. XXXX-XXXX-XXXX-XXXX" autocomplete="off" style="text-transform:uppercase;" />
+        <button type="submit" style="margin-top:14px; width:100%;">Connect Securely</button>
+        <p class="hint">Both Pairing ID and Secret Key are shown in your PrintBridge Android app. Files are encrypted on your device before upload.</p>
       </form>
     </div>
 
@@ -268,11 +270,11 @@
     <div class="perf" style="margin-top:16px;"></div>
     <div style="padding:16px 20px 20px;">
       <h2 style="font-size:12px; letter-spacing:1px; color:#8892b0; margin-bottom:10px; text-transform:uppercase;">
-        📱 PrintBridge Pro App (v2.6)
+        📱 PrintBridge Pro App (v2.7 Encrypted)
       </h2>
       <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:16px;">
-        <a href="/apk/PrintBridge-Pro.apk?v=26" download="PrintBridge-Pro.apk" style="display:block; padding:10px 14px; background:#0e3a2f; color:#34d399; border:1px solid #059669; border-radius:8px; text-decoration:none; font-weight:600; text-align:center; font-size:13px;">
-          ⬇ Download PrintBridge Pro 2.6v APK
+        <a href="/apk/PrintBridge-Pro.apk?v=27" download="PrintBridge-Pro.apk" style="display:block; padding:10px 14px; background:#0e3a2f; color:#34d399; border:1px solid #059669; border-radius:8px; text-decoration:none; font-weight:600; text-align:center; font-size:13px;">
+          ⬇ Download PrintBridge Pro 2.7v APK (E2EE)
         </a>
       </div>
       <h2 style="font-size:12px; letter-spacing:1px; color:#8892b0; margin-bottom:10px; text-transform:uppercase;">
@@ -291,11 +293,22 @@
   </div>
 </div>
 
+<script src="/e2ee.js"></script>
 <script src="/app.js"></script>
 <script>
   window.initPrintForm = function(endpoints, opts){
-    // Defensive guard: if this ever gets called a second time for the same
-    // page load, don't attach duplicate event listeners.
+    window.__lanPrintCtx = { endpoints, opts: opts || {} };
+    function getCtx() { return window.__lanPrintCtx; }
+    function authHeaders(extra) {
+      const h = Object.assign({}, extra || {});
+      const c = getCtx();
+      if (c.opts && c.opts.remote && c.opts.authToken) {
+        h["X-Relay-Auth"] = c.opts.authToken;
+      }
+      return h;
+    }
+
+    // Defensive guard: if this gets called again after changing server/ID, reuse updated context
     const form = document.getElementById('printForm');
     if (form.dataset.initialized === 'true') {
       if (typeof window.refreshPrintersExternal === 'function') window.refreshPrintersExternal();
@@ -304,7 +317,6 @@
     }
     form.dataset.initialized = 'true';
 
-    const isRemote = !!(opts && opts.remote);
     const printerSelect = document.getElementById('printer');
     const fileInput = document.getElementById('file');
     const filenameLabel = document.getElementById('filename');
@@ -356,7 +368,7 @@
     async function loadPrinters(){
       try{
         printerSelect.innerHTML = '<option value="">Checking printer status…</option>';
-        const res = await fetch(endpoints.printers);
+        const res = await fetch(getCtx().endpoints.printers, { headers: authHeaders() });
         const data = await res.json();
         printersData = data.printers || [];
         if (!printersData.length){
@@ -372,9 +384,10 @@
     window.refreshPrintersExternal = loadPrinters;
 
     async function fetchServerJobs(){
-      if (!endpoints.telemetry) return;
+      const url = getCtx().endpoints.telemetry;
+      if (!url) return;
       try {
-        const res = await fetch(endpoints.telemetry, { cache: "no-store" });
+        const res = await fetch(url, { cache: "no-store", headers: authHeaders() });
         if (!res.ok) return;
         const data = await res.json();
         if (Array.isArray(data.recentJobs)) {
@@ -471,26 +484,65 @@
       if (!fileInput.files[0]){ statusEl.textContent = 'Choose a file first'; statusEl.className = 'status err'; return; }
       if (!printerSelect.value){ statusEl.textContent = 'Choose a printer first'; statusEl.className = 'status err'; return; }
 
-      const fd = new FormData();
-      fd.append('file', fileInput.files[0]);
-      fd.append('printer', printerSelect.value);
-      fd.append('copies', copies);
-      fd.append('orientation', orientationSelect.value);
-      fd.append('paperSize', paperSizeSelect.value);
-      fd.append('side', sideSelect.value);
-      fd.append('scale', scaleSelect.value);
-      fd.append('pages', pagesInput.value);
-      fd.append('monochrome', monochromeCheck.checked ? 'true' : 'false');
+      const ctx = getCtx();
+      const remoteMode = !!(ctx.opts && ctx.opts.remote);
+      const chosenFile = fileInput.files[0];
 
       printBtn.disabled = true; printBtn.textContent = 'PRINTING…';
-      statusEl.textContent = isRemote ? 'Sending to your printer (may take a moment if it just woke up)…' : 'Sending to printer…';
+      statusEl.textContent = remoteMode ? 'Encrypting (AES-256) & sending to your printer…' : 'Sending to printer…';
+
+      let fd;
+      try {
+        fd = new FormData();
+        if (remoteMode) {
+          const buf = await chosenFile.arrayBuffer();
+          const printOpts = {
+            printer: printerSelect.value,
+            copies: String(copies),
+            orientation: orientationSelect.value,
+            paperSize: paperSizeSelect.value,
+            side: sideSelect.value,
+            scale: scaleSelect.value,
+            pages: pagesInput.value,
+            monochrome: monochromeCheck.checked ? 'true' : 'false',
+            isPreformatted: false,
+            bottomMarginInches: 0.0,
+          };
+          const encryptedBytes = await window.LanPrintE2EE.encryptPrintJob(
+            ctx.opts.pairingId,
+            ctx.opts.secretKey,
+            chosenFile.name,
+            printOpts,
+            buf
+          );
+          fd.append('file', new Blob([encryptedBytes], { type: 'application/octet-stream' }), 'encrypted.lpe');
+          fd.append('e2ee', '1');
+          fd.append('printer', printerSelect.value);
+        } else {
+          fd.append('file', chosenFile);
+          fd.append('printer', printerSelect.value);
+          fd.append('copies', copies);
+          fd.append('orientation', orientationSelect.value);
+          fd.append('paperSize', paperSizeSelect.value);
+          fd.append('side', sideSelect.value);
+          fd.append('scale', scaleSelect.value);
+          fd.append('pages', pagesInput.value);
+          fd.append('monochrome', monochromeCheck.checked ? 'true' : 'false');
+        }
+      } catch (encErr) {
+        statusEl.textContent = encErr.message || 'Encryption failed';
+        statusEl.className = 'status err';
+        printBtn.disabled = false;
+        printBtn.textContent = 'PRINT';
+        return;
+      }
 
       async function attemptPrint(retriesLeft){
         try{
-          const res = await fetch(endpoints.print, { method: 'POST', body: fd });
+          const res = await fetch(getCtx().endpoints.print, { method: 'POST', headers: authHeaders(), body: fd });
           const data = await res.json();
           if (!res.ok){
-            if (isRemote && retriesLeft > 0 && /offline/i.test(data.error || '')){
+            if (remoteMode && retriesLeft > 0 && /offline/i.test(data.error || '')){
               statusEl.textContent = 'Printer waking up, retrying…';
               await new Promise(r => setTimeout(r, 5000));
               return attemptPrint(retriesLeft - 1);
@@ -509,12 +561,12 @@
 
           statusEl.textContent = data.note ? data.note : 'Sent to printer.';
           statusEl.className = 'status ok';
-          localJobs.unshift({ ok: true, name: fileInput.files[0].name, printer: printerSelect.value, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
+          localJobs.unshift({ ok: true, name: chosenFile.name, printer: printerSelect.value, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
           fetchServerJobs();
         }catch(err){
           statusEl.textContent = err.message;
           statusEl.className = 'status err';
-          localJobs.unshift({ ok: false, name: fileInput.files[0].name, printer: printerSelect.value, error: err.message, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
+          localJobs.unshift({ ok: false, name: chosenFile.name, printer: printerSelect.value, error: err.message, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
           fetchServerJobs();
         }finally{
           printBtn.textContent = 'PRINT'; renderJobs();
@@ -522,15 +574,16 @@
           printBtn.disabled = false;
         }
       }
-      attemptPrint(isRemote ? 2 : 0);
+      attemptPrint(remoteMode ? 2 : 0);
     });
 
     function manualDuplexEndpoint(jobId, action){
-      return endpoints.print.replace(/\/print$/, `/print-manual/${jobId}/${action}`);
+      return getCtx().endpoints.print.replace(/\/print$/, `/print-manual/${jobId}/${action}`);
     }
 
     flipContinueBtn.addEventListener('click', async () => {
       if (!pendingJobId) return;
+      const remoteMode = !!(getCtx().opts && getCtx().opts.remote);
       flipContinueBtn.disabled = true;
       flipContinueBtn.textContent = 'PRINTING…';
 
@@ -538,12 +591,12 @@
         try{
           const res = await fetch(manualDuplexEndpoint(pendingJobId, 'continue'), {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ reverseEven: reverseEvenCheck.checked ? 'true' : 'false' }),
           });
           const data = await res.json();
           if (!res.ok){
-            if (isRemote && retriesLeft > 0 && /offline/i.test(data.error || '')){
+            if (remoteMode && retriesLeft > 0 && /offline/i.test(data.error || '')){
               flipContinueBtn.textContent = 'Waking printer…';
               await new Promise(r => setTimeout(r, 5000));
               return attemptContinue(retriesLeft - 1);
@@ -566,12 +619,12 @@
           renderJobs();
         }
       }
-      attemptContinue(isRemote ? 2 : 0);
+      attemptContinue(remoteMode ? 2 : 0);
     });
 
     flipCancelBtn.addEventListener('click', async () => {
       if (!pendingJobId) return;
-      try{ await fetch(manualDuplexEndpoint(pendingJobId, 'cancel'), { method: 'POST' }); } catch(e){}
+      try{ await fetch(manualDuplexEndpoint(pendingJobId, 'cancel'), { method: 'POST', headers: authHeaders() }); } catch(e){}
       flipBanner.classList.add('hidden');
       pendingJobId = null;
       printBtn.disabled = false;

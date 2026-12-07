@@ -1,7 +1,8 @@
-const CACHE_NAME = "lan-print-shell-v3";
+const CACHE_NAME = "lan-print-shell-v4";
 const SHELL_FILES = [
   "/",
   "/index.html",
+  "/e2ee.js",
   "/app.js",
   "/manifest.json",
   "/icons/icon-192.png",
